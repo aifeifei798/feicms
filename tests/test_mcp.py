@@ -197,7 +197,9 @@ def test_tool_catalogue_endpoint():
     assert {tool["name"] for tool in tools} == TOOL_NAMES
     assert all(tool["scopes"] for tool in tools)
     info = client.get("/mcp").json()
-    assert info["name"] == "feicms" and sorted(info["tools"]) == sorted(TOOL_NAMES)
+    # Anonymous visitors get the handshake only; the tool catalogue needs credentials
+    # (redteam-report.md: GET /mcp published every tool name without auth).
+    assert info["name"] == "feicms" and "tools" not in info
 
 
 def test_stdio_handler_is_reusable():

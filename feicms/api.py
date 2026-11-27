@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -55,11 +56,18 @@ async def lifespan(app: FastAPI):
         await dispose()
 
 
+# `/docs` + `/openapi.json` published the whole admin surface (password/token/apikeys
+# paths) to anonymous visitors — redteam-report.md LOW finding. Off by default;
+# set FEICMS_DOCS=1 for local development.
+_docs_enabled = os.environ.get("FEICMS_DOCS", "").strip() == "1"
 app = FastAPI(
     title="feicms 资源站采集与维护 API",
     description="Aggregate resource sites into one database, expose a searchable API, and keep sources healthy.",
     version="0.1.0",
     lifespan=lifespan,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
 )
 
 app.add_middleware(
@@ -68,6 +76,21 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request, call_next):
+    """Frame/no-sniff/referrer headers on every response (redteam-report.md round 4: none
+    were set, so the SPA and admin panel were framable). No CSP: the app loads posters
+    from many external CDNs and needs the empirical allowlist first. HSTS only when the
+    request actually arrived over TLS — plain HTTP on :8000 must not get it."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.scope.get("scheme") == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 app.include_router(auth_router)
 app.include_router(keys_router)

@@ -634,15 +634,19 @@ mcp_router = APIRouter()
 async def mcp_info(request: Request) -> dict[str, Any]:
     """Small discovery endpoint: what this MCP server offers."""
     principal = await authenticate(request)
-    return {
+    body = {
         "name": SERVER_INFO["name"],
         "version": SERVER_INFO["version"],
         "transport": "streamable http",
         "endpoint": "/mcp",
         "read_only": True,
         "authenticated": principal is not None,
-        "tools": sorted(TOOL_NAMES),
     }
+    # The tool list is the attack surface map; anonymous visitors get the handshake
+    # only (redteam-report.md: GET /mcp without credentials listed all tool names).
+    if principal is not None:
+        body["tools"] = sorted(TOOL_NAMES)
+    return body
 
 
 @mcp_router.post("/mcp")

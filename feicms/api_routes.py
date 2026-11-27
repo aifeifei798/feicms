@@ -45,6 +45,8 @@ from . import db
 from . import embeddings as embeddings_mod
 from .db import IS_SQLITE, session
 from .fetcher import FetchError, Fetcher
+from .ratelimit import client_ip, login_limiter, vod_limiter
+from .url_guard import fetch_guarded
 from .health import check_source, health_check_all, health_rank
 from .hls import cached_clean
 from .images import (
@@ -132,8 +134,12 @@ async def auth_status(request: Request) -> dict[str, Any]:
 
 
 @auth_router.post("/login")
-async def login(body: LoginRequest, response: Response) -> dict[str, Any]:
+async def login(body: LoginRequest, response: Response, request: Request) -> dict[str, Any]:
     """Exchange username/password for a signed token (also set as a browser cookie)."""
+    # Brute-force gate (redteam-report.md round 4): 12 rapid attempts were all
+    # answered, so a password list could run indefinitely against this endpoint.
+    if not login_limiter.allow(client_ip(request)):
+        raise HTTPException(429, "请求过于频繁，请稍后再试")
     if not auth_enabled():
         return {"token": None, "user": "anonymous", "expires_in": 0, "message": "认证未启用：FEICMS_ADMIN_USER / FEICMS_ADMIN_PASSWORD 为空"}
     if not check_credentials(body.username, body.password):
@@ -1106,6 +1112,7 @@ provide_router = APIRouter(dependencies=[Depends(require_auth)] if not settings.
 
 @provide_router.get("/provide/vod")
 async def provide_vod(
+    request: Request,
     ac: str = "list",
     q: str | None = None,
     t: str | None = None,
@@ -1113,6 +1120,11 @@ async def provide_vod(
     limit: int = Query(20, ge=1, le=100),
 ) -> dict[str, Any]:
     """Serve the local database using the same shape as upstream resource sites."""
+    # Throttle (redteam-report.md round 4): the whole catalog (~50735 pages of
+    # ~25 KB) was crawlable unauthenticated and unthrottled — cheap full dump
+    # plus small-request/big-response amplification.
+    if not vod_limiter.allow(client_ip(request)):
+        raise HTTPException(429, "请求过于频繁，请稍后再试")
     async with session() as s:
         stmt = select(Video)
         if q:
@@ -1465,33 +1477,26 @@ async def site_pic(image_id: int) -> FileResponse | RedirectResponse:
 _hls_fetcher: Fetcher | None = None
 
 
-def _private_host(netloc: str) -> bool:
-    host = netloc.rsplit("@", 1)[-1].split(":")[0].strip("[]").lower()
-    if host in ("localhost", "::1") or host.endswith(".local"):
-        return True
-    match = re.match(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$", host)
-    if match:
-        a, b = int(match.group(1)), int(match.group(2))
-        return a == 127 or a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) or a == 169
-    return False
-
-
 @site_router.get("/hls", response_model=None)
 async def site_hls(u: str = Query(..., min_length=8)) -> Response:
-    """Cleaned upstream m3u8: ad blocks dropped, URLs absolutised."""
+    """Cleaned upstream m3u8: ad blocks dropped, URLs absolutised.
+
+    Fetched hop by hop through `url_guard.fetch_guarded`: the host of every hop
+    — entry URL and each redirect target — is re-checked against the private
+    blacklist (redteam-report.md: libcurl followed redirects inward unchecked,
+    and hex spellings like `0x7f000001` walked past the old `_private_host`
+    regex into the cluster; both are refused now).
+    """
     global _hls_fetcher
-    parts = urlsplit(u.strip())
+    url = u.strip()
+    parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         raise HTTPException(400, "仅支持 http/https 的 m3u8 地址")
-    if ".m3u8" not in parts.path.lower() and "m3u8" not in (parts.query or "").lower():
-        raise HTTPException(400, "地址不是 m3u8 播放列表")
-    if _private_host(parts.netloc):
-        raise HTTPException(400, "拒绝请求内网地址")
 
     if _hls_fetcher is None:
         _hls_fetcher = Fetcher(timeout=15)
     try:
-        result = await _hls_fetcher.get(u.strip())
+        result = await fetch_guarded(_hls_fetcher, url, require_m3u8=True)
     except FetchError as exc:
         raise HTTPException(502, f"拉取播放列表失败：{exc}") from exc
 
@@ -1513,19 +1518,20 @@ async def site_hls_seg(u: str = Query(..., min_length=8)) -> Response:
     The browser never fetches upstream CDNs directly: they hotlink-guard,
     redirect across hosts and skip CORS headers. Segments are small (~1MB), so
     buffering them whole through the impersonating client is fine; requests are
-    uncached to keep memory and disk out of the hot path.
+    uncached to keep memory and disk out of the hot path. Redirects are followed
+    hop by hop with the same `url_guard` re-check as `/hls` — the old entry-only
+    `_private_host` check let a redirect or a hex spelling reach the cluster.
     """
     global _hls_fetcher
-    parts = urlsplit(u.strip())
+    url = u.strip()
+    parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         raise HTTPException(400, "仅支持 http/https 地址")
-    if _private_host(parts.netloc):
-        raise HTTPException(400, "拒绝请求内网地址")
 
     if _hls_fetcher is None:
         _hls_fetcher = Fetcher(timeout=30)
     try:
-        result = await _hls_fetcher.get_bytes(u.strip(), max_size=32 * 1024 * 1024)
+        result = await fetch_guarded(_hls_fetcher, url, is_bytes=True, max_size=32 * 1024 * 1024)
     except FetchError as exc:
         raise HTTPException(502, f"拉取分片失败：{exc}") from exc
 

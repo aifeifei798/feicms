@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import socket
+
 from feicms.hls import clean_playlist, proxied_seg_url, proxied_url
-from feicms.api_routes import _private_host
+from feicms.url_guard import REASON, guard_host, is_blocked_host
 
 PLAYLIST_URL = "https://cdn.example.com/20261030/cWJ62vPX/1500kb/hls/index.m3u8"
 FILM_DIR = "https://cdn.example.com/20261030/cWJ62vPX/1500kb/hls/"
@@ -141,10 +143,17 @@ def test_master_playlist_variants_are_routed_through_the_proxy():
     assert proxied_url("https://cdn.example.com/iframe.m3u8") in cleaned
 
 
-def test_private_hosts_are_rejected():
-    assert _private_host("127.0.0.1:8000")
-    assert _private_host("10.0.0.5")
-    assert _private_host("192.168.1.10:9000")
-    assert _private_host("localhost")
-    assert not _private_host("cdn.example.com")
-    assert not _private_host("2609.lajiao2026.com:443")
+def test_private_hosts_are_rejected(monkeypatch):
+    def fake_getaddrinfo(host, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    assert guard_host("http://127.0.0.1:8000/x.m3u8") == REASON
+    assert guard_host("http://10.0.0.5/x.m3u8") == REASON
+    assert guard_host("http://192.168.1.10:9000/x.m3u8") == REASON
+    assert guard_host("http://localhost/x.m3u8") == REASON
+    # Spellings the old dotted-quad regex missed (redteam-report.md round 3).
+    assert guard_host("http://0x7f000001:19001/x.m3u8") == REASON
+    assert is_blocked_host("127.1")
+    assert guard_host("https://cdn.example.com/x.m3u8") is None
+    assert not is_blocked_host("2609.lajiao2026.com")

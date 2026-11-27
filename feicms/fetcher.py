@@ -67,6 +67,10 @@ class FetchResult:
     # Final URL after redirects - needed to resolve relative URLs in a
     # redirected response body (e.g. HLS playlists served from another host).
     final_url: str | None = None
+    # Response headers - the redirect Location is what the guarded HLS loop
+    # follows hop by hop (redteam-report.md: redirects were followed internally
+    # with no re-validation, so a public host could bounce the request inward).
+    headers: dict[str, str] | None = None
 
 
 @contextlib.contextmanager
@@ -127,7 +131,12 @@ class Fetcher:
             self._curl[profile] = session
         return session
 
-    async def get(self, url: str, referer: str | None = None) -> FetchResult:
+    async def get(
+        self, url: str, referer: str | None = None, *, follow_redirects: bool = True, allow_empty: bool = False
+    ) -> FetchResult:
+        """GET `url`. `follow_redirects=False` + `allow_empty=True` are what the
+        guarded HLS loop uses: it follows Location itself and re-validates each
+        hop, so redirect responses (empty bodies) must not raise."""
         headers = dict(DEFAULT_HEADERS)
         if referer:
             headers["Referer"] = referer
@@ -139,15 +148,15 @@ class Fetcher:
             profile = profiles[attempt % len(profiles)]
             started = time.perf_counter()
             try:
-                resp = await self._session(profile).get(url, headers=headers)
+                resp = await self._session(profile).get(url, headers=headers, allow_redirects=follow_redirects)
                 text = resp.text
                 if resp.status_code >= 400:
                     raise FetchError(f"HTTP {resp.status_code}: {text[:160]}")
-                if not text:
+                if not text and not allow_empty:
                     raise FetchError(f"empty response body from {url}")
                 return FetchResult(
                     text, resp.status_code, (time.perf_counter() - started) * 1000, profile,
-                    final_url=str(resp.url),
+                    final_url=str(resp.url), headers=dict(resp.headers),
                 )
             except Exception as exc:  # noqa: BLE001 - retried below
                 last_error = exc
@@ -157,19 +166,29 @@ class Fetcher:
         # Last resort: plain httpx (some hosts reject browser fingerprints too).
         try:
             started = time.perf_counter()
-            resp = await self._httpx.get(url, headers=headers)
+            resp = await self._httpx.send(
+                self._httpx.build_request("GET", url, headers=headers), follow_redirects=follow_redirects
+            )
             resp.raise_for_status()
-            if not resp.text:
+            if not resp.text and not allow_empty:
                 raise FetchError(f"empty response body from {url}")
             return FetchResult(
                 resp.text, resp.status_code, (time.perf_counter() - started) * 1000, "httpx",
-                final_url=str(resp.url),
+                final_url=str(resp.url), headers=dict(resp.headers),
             )
         except Exception as exc:  # noqa: BLE001
             message = str(last_error) or str(exc)
             raise FetchError(f"{url} -> {message}") from exc
 
-    async def get_bytes(self, url: str, referer: str | None = None, max_size: int | None = None) -> FetchResult:
+    async def get_bytes(
+        self,
+        url: str,
+        referer: str | None = None,
+        max_size: int | None = None,
+        *,
+        follow_redirects: bool = True,
+        allow_empty: bool = False,
+    ) -> FetchResult:
         """Same as get(), but returns raw bytes (used for poster images)."""
         headers = dict(DEFAULT_HEADERS)
         if referer:
@@ -182,15 +201,18 @@ class Fetcher:
             profile = profiles[attempt % len(profiles)]
             started = time.perf_counter()
             try:
-                resp = await self._session(profile).get(url, headers=headers)
+                resp = await self._session(profile).get(url, headers=headers, allow_redirects=follow_redirects)
                 if resp.status_code >= 400:
                     raise FetchError(f"HTTP {resp.status_code}: {resp.text[:160]}")
                 body = resp.content
-                if not body:
+                if not body and not allow_empty:
                     raise FetchError(f"empty response body from {url}")
                 if max_size and len(body) > max_size:
                     raise FetchError(f"response too large ({len(body)} bytes > {max_size})")
-                return FetchResult("", resp.status_code, (time.perf_counter() - started) * 1000, profile, body)
+                return FetchResult(
+                    "", resp.status_code, (time.perf_counter() - started) * 1000, profile, body,
+                    final_url=str(resp.url), headers=dict(resp.headers),
+                )
             except Exception as exc:  # noqa: BLE001 - retried below
                 last_error = exc
                 if attempt < settings.max_retries - 1:
@@ -198,14 +220,19 @@ class Fetcher:
 
         try:
             started = time.perf_counter()
-            resp = await self._httpx.get(url, headers=headers)
+            resp = await self._httpx.send(
+                self._httpx.build_request("GET", url, headers=headers), follow_redirects=follow_redirects
+            )
             resp.raise_for_status()
             body = resp.content
-            if not body:
+            if not body and not allow_empty:
                 raise FetchError(f"empty response body from {url}")
             if max_size and len(body) > max_size:
                 raise FetchError(f"response too large ({len(body)} bytes > {max_size})")
-            return FetchResult("", resp.status_code, (time.perf_counter() - started) * 1000, "httpx", body)
+            return FetchResult(
+                "", resp.status_code, (time.perf_counter() - started) * 1000, "httpx", body,
+                final_url=str(resp.url), headers=dict(resp.headers),
+            )
         except Exception as exc:  # noqa: BLE001
             raise FetchError(f"{url} -> {str(last_error) or str(exc)}") from exc
 
