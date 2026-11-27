@@ -79,3 +79,25 @@ def test_token_is_signed_and_expires():
     assert decode_token("garbage") is None
 
     _disable_auth()
+
+
+def test_forged_credential_derived_token_rejected():
+    """Round-5 finding: the signing key must never fall back to credentials.
+
+    An anonymous attacker who knows the (weak, default) admin password used to
+    be able to forge a valid token offline and take over the whole admin API.
+    """
+    _enable_auth()
+    import hashlib
+    import hmac
+    import time
+
+    from feicms.auth import decode_token
+    from feicms.config import settings
+
+    payload = f"admin|{int(time.time()) + 3600}"
+    legacy_key = f"{settings.admin_user}|{settings.admin_password}".encode("utf-8")
+    forged = hmac.new(legacy_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    assert decode_token(f"{payload}.{forged}") is None
+
+    _disable_auth()

@@ -4,7 +4,7 @@ Credentials come from .env:
 
     FEICMS_ADMIN_USER      empty  ->  admin login disabled
     FEICMS_ADMIN_PASSWORD  required together with the user
-    FEICMS_SECRET          token signing key (defaults to user+password)
+    FEICMS_SECRET          token signing key (random per process when unset)
     FEICMS_TOKEN_TTL       token lifetime in seconds (default 24h)
 
 Two kinds of clients:
@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import secrets
 import time
 from dataclasses import dataclass, field
 
@@ -55,8 +56,15 @@ def auth_enabled() -> bool:
     return bool(settings.admin_user and settings.admin_password)
 
 
+_FALLBACK_SECRET = secrets.token_hex(32)
+
+
 def _secret() -> bytes:
-    return (settings.secret or f"{settings.admin_user}|{settings.admin_password}").encode("utf-8")
+    # Never derive the signing key from the admin credentials: a weak default
+    # password would let anyone forge admin tokens offline (redteam round 5).
+    # Without FEICMS_SECRET the key is random per process, so tokens die on
+    # restart — set FEICMS_SECRET in .env for stable sessions.
+    return (settings.secret or _FALLBACK_SECRET).encode("utf-8")
 
 
 def make_token(user: str, ttl: int | None = None) -> str:
